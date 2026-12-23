@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>德州扑克 GTO 训练器 · 8 人桌 100 局</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">德州扑克 GTO 训练器</div>
+  <div class="meta" id="meta"></div>
+  <div class="top-actions">
+    <button id="btnStats" class="ghost">总览</button>
+    <button id="btnReset" class="ghost">重新开始</button>
+  </div>
+</header>
+
+<main>
+  <section id="start" class="panel start">
+    <h1>8 人桌 · 100 局实战</h1>
+    <p>你在一张 8 人桌上进行 100 局无限注德州扑克，每局起始筹码 100bb，盲注 0.5/1bb。难度会随着局数逐步提高：前期对手偏松、爱跟注，后期对手越来越接近 GTO 打法，局面也更复杂。</p>
+    <p>每局结束后，系统会复盘你的每一个决定，给出当时的近似 GTO 策略频率，以及你的选择偏离了多少。</p>
+    <p class="fine">说明：这里的 GTO 是在浏览器本地计算的近似策略。翻前依据各位置的标准开池、3bet、跟注范围；翻后依据蒙特卡洛权益、底池赔率和牌面结构。它用于训练思路，不等同于商业求解器的精确解。</p>
+    <div class="levels">
+      <div><b>入门</b><span>第 1–20 局</span><em>对手偏松被动，喜欢跟注</em></div>
+      <div><b>初级</b><span>第 21–40 局</span><em>开始有攻击性，仍常犯错</em></div>
+      <div><b>中级</b><span>第 41–60 局</span><em>接近常规玩家，会 3bet</em></div>
+      <div><b>高级</b><span>第 61–80 局</span><em>大体按策略行动</em></div>
+      <div><b>高手</b><span>第 81–100 局</span><em>基本按近似 GTO 行动</em></div>
+    </div>
+    <div class="start-buttons">
+      <button id="btnStart" class="primary">开始训练</button>
+      <button id="btnContinue" class="ghost hidden">继续上次进度</button>
+    </div>
+  </section>
+
+  <section id="tableWrap" class="hidden">
+    <div class="table" id="table">
+      <div class="felt">
+        <div class="pot" id="pot"></div>
+        <div class="board" id="board"></div>
+        <div class="street" id="streetLabel"></div>
+      </div>
+    </div>
+    <div class="controls" id="controls"></div>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+
+<div id="modal" class="modal hidden"><div class="modal-card" id="modalCard"></div></div>
+
+<script src="engine.js"></script>
+<script src="game.js"></script>
+<script src="strategy.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
