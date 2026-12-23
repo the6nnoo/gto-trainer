@@ -3,7 +3,7 @@
   'use strict';
   const E = window.GTOEngine, G = window.GTOGame, S = window.GTOStrategy;
   const HERO = 0;
-  const TOTAL = 100;
+  let TOTAL = 100;
   const SAVE_KEY = 'gto-trainer-8max-v1';
   const NAMES = ['你', '对手 1', '对手 2', '对手 3', '对手 4', '对手 5', '对手 6', '对手 7'];
 
@@ -16,8 +16,76 @@
     { from: 61, to: 80, name: '高级', desc: '对手大体按策略行动，偶尔偏离' },
     { from: 81, to: 100, name: '高手', desc: '对手基本按近似 GTO 行动，包含平衡的诈唬' }
   ];
-  function levelOf(n) { return LEVELS.find(l => n >= l.from && n <= l.to) || LEVELS[4]; }
-  function skillOf(n) { return Math.min(1, Math.max(0, (n - 1) / 90)); }
+  // 难度：levelMode 为 'progress' 时随局数逐渐提高，否则固定为 levelIndex 对应的档位
+  function levelOf(n) {
+    if (state && state.levelMode === 'fixed') return LEVELS[state.levelIndex] || LEVELS[0];
+    return LEVELS[progressIndex(n, (state && state.total) || TOTAL || 100)];
+  }
+  // 逐渐提高时每一局对应的难度档。局数少于 5 时从入门开始逐局连续升级，不跳档
+  function progressIndex(n, total) {
+    if (total < 5) return Math.min(4, Math.max(0, n - 1));
+    return Math.min(4, Math.floor((n - 1) * 5 / Math.max(1, total)));
+  }
+  function skillOf(n) {
+    if (state && state.levelMode === 'fixed') return [0.05, 0.28, 0.5, 0.75, 1][state.levelIndex] ?? 0.05;
+    const total = (state && state.total) || TOTAL || 100;
+    if (total < 5) return [0.05, 0.28, 0.5, 0.75, 1][progressIndex(n, total)];
+    return Math.min(1, Math.max(0, (n - 1) / Math.max(1, total - 1)));
+  }
+  function randomRng() {
+    if (window.crypto && crypto.getRandomValues) {
+      return function () { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] / 4294967296; };
+    }
+    return Math.random;
+  }
+
+  // ---------- 音效（浏览器本地合成，不依赖外部文件） ----------
+  let audioCtx = null;
+  let muted = false;
+  try { muted = localStorage.getItem('gto-trainer-muted') === '1'; } catch (e) {}
+  function ensureAudio() {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch (e) { audioCtx = null; }
+    return audioCtx;
+  }
+  function tone(freq, dur, type, gain, delay) {
+    const ac = ensureAudio();
+    if (muted || !ac) return;
+    const t = ac.currentTime + (delay || 0);
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(gain || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+  function swish(delay) {
+    const ac = ensureAudio();
+    if (muted || !ac) return;
+    const t = ac.currentTime + (delay || 0);
+    const len = Math.floor(ac.sampleRate * 0.07);
+    const buf = ac.createBuffer(1, len, ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ac.createBufferSource(); src.buffer = buf;
+    const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 2400;
+    const g = ac.createGain(); g.gain.value = 0.12;
+    src.connect(f); f.connect(g); g.connect(ac.destination);
+    src.start(t);
+  }
+  const sfx = {
+    deal() { for (let i = 0; i < 4; i++) swish(i * 0.06); },
+    board(n) { for (let i = 0; i < n; i++) swish(i * 0.07); },
+    fold() { tone(180, 0.12, 'triangle', 0.06); },
+    check() { tone(520, 0.05, 'square', 0.035); setTimeout(() => tone(420, 0.05, 'square', 0.03), 70); },
+    chips() { tone(1400, 0.04, 'square', 0.03); tone(1900, 0.05, 'square', 0.025, 0.05); },
+    win() { tone(660, 0.12, 'sine', 0.06); tone(880, 0.18, 'sine', 0.06, 0.12); },
+    lose() { tone(330, 0.16, 'sine', 0.05); tone(247, 0.22, 'sine', 0.05, 0.15); }
+  };
+  function syncSoundButton() { const b = $('btnSound'); if (b) b.textContent = muted ? '音效：关' : '音效：开'; }
 
   let state = null; // 训练进度
   let hand = null;
@@ -25,9 +93,15 @@
   let decisions = [];
   let busy = false;
   let timer = null;
+  let lastBoardLen = 0;
 
-  function newState() {
-    return { handNo: 1, button: Math.floor(Math.random() * 8), seed: (Math.random() * 1e9) | 0, history: [], finished: false };
+  function newState(opts) {
+    opts = opts || {};
+    const total = Math.max(1, Math.min(500, Math.round(opts.total || 100)));
+    return {
+      handNo: 1, button: Math.floor(Math.random() * 8), seed: (Math.random() * 1e9) | 0, history: [], finished: false,
+      total, levelMode: opts.levelMode || 'progress', levelIndex: opts.levelIndex || 0
+    };
   }
   function save() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(state)); } catch (e) {} }
   function load() { try { const s = localStorage.getItem(SAVE_KEY); return s ? JSON.parse(s) : null; } catch (e) { return null; } }
@@ -73,6 +147,7 @@
     $('pot').textContent = '底池 ' + G.fmt(hand.pot());
     const b = $('board'); b.innerHTML = '';
     hand.board.forEach(c => b.appendChild(cardEl(c, false)));
+    if (hand.board.length > lastBoardLen) { sfx.board(hand.board.length - lastBoardLen); lastBoardLen = hand.board.length; }
     const names = { preflop: '翻前', flop: '翻牌', turn: '转牌', river: '河牌', done: '本局结束' };
     $('streetLabel').textContent = names[hand.street] || '';
   }
@@ -87,7 +162,8 @@
   function renderMeta() {
     const lv = levelOf(state.handNo);
     const losses = state.history.reduce((s, h) => s + h.loss, 0);
-    $('meta').textContent = '第 ' + Math.min(state.handNo, TOTAL) + ' / ' + TOTAL + ' 局 · 难度：' + lv.name + ' · ' + lv.desc +
+    TOTAL = state.total || 100;
+    $('meta').textContent = '第 ' + Math.min(state.handNo, TOTAL) + ' / ' + TOTAL + ' 局 · 难度：' + lv.name + (state.levelMode === 'fixed' ? '（固定）' : '') + ' · ' + lv.desc +
       ' · 累计偏离 ' + losses.toFixed(1) + ' bb';
   }
 
@@ -160,7 +236,9 @@
   function startHand() {
     decisions = [];
     $('log').innerHTML = '';
-    rng = E.mulberry32((state.seed + state.handNo * 7919) >>> 0);
+    rng = randomRng();
+    sfx.deal();
+    lastBoardLen = 0;
     hand = new G.Hand({ button: state.button, rng, handNo: state.handNo });
     hand.startStacks = hand.players.map(p => p.stack + p.committed);
     logLine('—— 第 ' + state.handNo + ' 局 · 难度 ' + levelOf(state.handNo).name + ' ——');
@@ -175,14 +253,18 @@
     if (hand.toAct === HERO) { showHeroControls(); return; }
     $('controls').innerHTML = '<span class="hint">等待其他玩家行动…</span>';
     busy = true;
+    const heroOut = hand.players[HERO].folded;
     timer = setTimeout(() => {
       const seat = hand.toAct;
       const act = opponentAction(seat);
       const rec = hand.apply(act);
       logLine(NAMES[seat] + '（' + posLabel(hand.players[seat].pos) + '）' + (rec.text || rec.type));
+      if (rec.type === 'fold') sfx.fold();
+      else if (rec.type === 'check') sfx.check();
+      else sfx.chips();
       busy = false;
       step();
-    }, 450);
+    }, heroOut ? 60 : 450);
   }
 
   function describe(rec) {
@@ -256,6 +338,9 @@
     const g = S.grade(adv, chosen, hand, HERO, { street: before.street, raisesBefore: before.raisesBefore, to: rec.to, allIn: rec.allIn, pot: before.pot });
     decisions.push({ before, chosen, to: rec.to, adv: serializeAdv(adv), grade: g, actionText: rec.text });
     logLine('你（' + posLabel(before.pos) + '）' + (rec.text || chosen));
+    if (chosen === 'fold') sfx.fold();
+    else if (chosen === 'check') sfx.check();
+    else sfx.chips();
     step();
   }
   function serializeAdv(a) {
@@ -278,6 +363,7 @@
     state.history.push(record);
     save();
     renderMeta();
+    if (net > 0) sfx.win(); else if (net < 0) sfx.lose();
     showReview(record);
   }
 
@@ -333,8 +419,9 @@
       note += ' 金色是你的选择。';
       html += '<div class="note">' + note + '</div></div>';
     });
+    TOTAL = state.total || 100;
     const last = state.handNo >= TOTAL;
-    html += '<div class="modal-actions">' + (last ? '<button class="primary" id="mNext">查看 100 局总结</button>' : '<button class="primary" id="mNext">下一局</button>') + '</div>';
+    html += '<div class="modal-actions">' + (last ? '<button class="primary" id="mNext">查看总结</button>' : '<button class="primary" id="mNext">下一局</button>') + '</div>';
     card.innerHTML = html;
     $('modal').classList.remove('hidden');
     $('mNext').onclick = () => {
@@ -353,21 +440,22 @@
     const totalLoss = hs.reduce((s, h) => s + h.loss, 0);
     const totalNet = hs.reduce((s, h) => s + h.net, 0);
     const dec = hs.reduce((s, h) => s + h.decisions, 0);
-    let html = '<h2>' + (state.finished ? '100 局训练总结' : '训练总览') + '</h2>';
+    TOTAL = state.total || 100;
+    let html = '<h2>' + (state.finished ? '训练总结' : '训练总览') + '</h2>';
     html += '<div class="summary"><div class="chip">已完成 <b>' + hs.length + '</b> 局</div><div class="chip">决策次数 <b>' + dec + '</b></div>' +
       '<div class="chip">累计策略偏离 <b>' + totalLoss.toFixed(1) + ' bb</b></div><div class="chip">每次决策平均偏离 <b>' + (dec ? (totalLoss / dec).toFixed(2) : '0') + ' bb</b></div>' +
       '<div class="chip">累计输赢 <b>' + (totalNet >= 0 ? '+' : '') + (totalNet / 100).toFixed(1) + ' bb</b></div></div>';
         const rows = [];
     html += '<table class="stats"><tr><th>难度</th><th>局数</th><th>决策</th><th>平均每局偏离</th><th>明显偏差及以上</th><th>输赢</th></tr>';
     LEVELS.forEach(l => {
-      const part = hs.filter(h => h.handNo >= l.from && h.handNo <= l.to);
+      const part = hs.filter(h => h.level === l.name);
       if (!part.length) return;
       const loss = part.reduce((s, h) => s + h.loss, 0);
       const d = part.reduce((s, h) => s + h.decisions, 0);
       const m = part.reduce((s, h) => s + h.mistakes, 0);
       const net = part.reduce((s, h) => s + h.net, 0);
-      html += '<tr><td>' + l.name + '（' + l.from + '-' + l.to + '）</td><td>' + part.length + '</td><td>' + d + '</td><td>' + (loss / part.length).toFixed(2) + ' bb</td><td>' + m + '</td><td>' + (net / 100).toFixed(1) + ' bb</td></tr>';
-      rows.push('<div class="stat-card"><b>' + l.name + '（' + l.from + '–' + l.to + ' 局）</b>' +
+      html += '<tr><td>' + l.name + '</td><td>' + part.length + '</td><td>' + d + '</td><td>' + (loss / part.length).toFixed(2) + ' bb</td><td>' + m + '</td><td>' + (net / 100).toFixed(1) + ' bb</td></tr>';
+      rows.push('<div class="stat-card"><b>' + l.name + '</b>' +
         '<span>局数 ' + part.length + '</span><span>决策 ' + d + '</span>' +
         '<span>平均每局偏离 ' + (loss / part.length).toFixed(2) + ' bb</span>' +
         '<span>明显偏差及以上 ' + m + '</span>' +
@@ -376,26 +464,105 @@
     html += '</table>';
     html += '<div class="stats-cards">' + rows.join('') + '</div>';
     html += '<p class="note">偏离值是你的选择与近似 GTO 策略相比的估计损失，单位为大盲。混合策略中频率不低的动作不会被重罚。输赢受运气影响很大，判断水平更应看偏离值。</p>';
-    html += '<div class="modal-actions"><button class="ghost" id="mClose">关闭</button>' + (state.finished ? '<button class="primary" id="mAgain">再来 100 局</button>' : '') + '</div>';
+    html += '<div class="modal-actions"><button class="ghost" id="mClose">关闭</button>' + (state.finished ? '<button class="primary" id="mAgain">再来一次</button>' : '') + '</div>';
     card.innerHTML = html;
     $('modal').classList.remove('hidden');
     $('mClose').onclick = () => $('modal').classList.add('hidden');
-    if ($('mAgain')) $('mAgain').onclick = () => { $('modal').classList.add('hidden'); state = newState(); save(); startHand(); };
+    if ($('mAgain')) $('mAgain').onclick = () => { $('modal').classList.add('hidden'); backToStart(); };
   }
 
   // ---------- 启动 ----------
-  $('btnStart').onclick = () => { state = newState(); save(); showGame(); startHand(); };
-  $('btnContinue').onclick = () => { state = load() || newState(); showGame(); if (state.finished) { startHandView(); showSummary(); } else startHand(); };
+  $('btnStart').onclick = () => { ensureAudio(); state = newState(readSetup()); save(); showGame(); syncLevelSelect(); startHand(); };
+  $('btnContinue').onclick = () => { ensureAudio(); state = load() || newState(); if (!state.total) state.total = 100; TOTAL = state.total; showGame(); syncLevelSelect(); if (state.finished) { startHandView(); showSummary(); } else startHand(); };
   $('btnReset').onclick = () => {
-    if (!confirm('确定重新开始 100 局吗？当前进度会被清除。')) return;
-    clearTimeout(timer);
-    state = newState(); save(); showGame(); startHand();
+    if (!confirm('确定结束当前训练并重新选择局数和难度吗？当前进度会被清除。')) return;
+    backToStart();
+  };
+  $('btnSound').onclick = () => {
+    muted = !muted;
+    try { localStorage.setItem('gto-trainer-muted', muted ? '1' : '0'); } catch (e) {}
+    syncSoundButton();
+    if (!muted) { ensureAudio(); sfx.chips(); }
   };
   $('btnStats').onclick = () => { if (state) showSummary(); };
+
+  let setup = { total: 100, levelMode: 'progress', levelIndex: 0 };
+  function readSetup() {
+    const n = parseInt($('countInput').value, 10);
+    setup.total = isFinite(n) ? Math.max(1, Math.min(500, n)) : 100;
+    $('countInput').value = setup.total;
+    return setup;
+  }
+  function renderPreview() {
+    const box = $('levelPreview');
+    if (!box) return;
+    const total = setup.total;
+    // 预览范围按实际使用的难度划分计算，局数少于 5 时只列出真正会出现的难度
+    const handsByLevel = LEVELS.map(() => []);
+    for (let n = 1; n <= total; n++) {
+      handsByLevel[progressIndex(n, total)].push(n);
+    }
+    box.innerHTML = LEVELS.map((l, i) => {
+      const hs = handsByLevel[i];
+      if (setup.levelMode === 'progress' && !hs.length) return '';
+      let sub = '固定难度';
+      if (setup.levelMode === 'progress') {
+        sub = hs[0] === hs[hs.length - 1] ? ('第 ' + hs[0] + ' 局') : ('第 ' + hs[0] + '–' + hs[hs.length - 1] + ' 局');
+      }
+      const on = setup.levelMode === 'fixed' && setup.levelIndex === i ? 'on' : '';
+      return '<button type="button" data-level="' + i + '" class="' + on + '"><b>' + l.name + '</b><span>' + sub + '</span><em>' + l.desc + '</em></button>';
+    }).join('');
+    box.querySelectorAll('button').forEach(b => b.onclick = () => setLevel(b.dataset.level));
+  }
+  function setLevel(v) {
+    if (v === 'progress') setup.levelMode = 'progress';
+    else { setup.levelMode = 'fixed'; setup.levelIndex = +v; }
+    $('levelChoices').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.level === String(v)));
+    renderPreview();
+  }
+  function setCount(n) {
+    setup.total = Math.max(1, Math.min(500, Math.round(n) || 1));
+    $('countInput').value = setup.total;
+    $('countChoices').querySelectorAll('button').forEach(b => b.classList.toggle('on', +b.dataset.count === setup.total));
+    renderPreview();
+  }
+  function syncLevelSelect() {
+    const sel = $('levelSelect');
+    if (!sel || !state) return;
+    sel.value = state.levelMode === 'fixed' ? String(state.levelIndex) : 'progress';
+  }
+  function backToStart() {
+    clearTimeout(timer);
+    busy = false;
+    hand = null;
+    $('modal').classList.add('hidden');
+    $('tableWrap').classList.add('hidden');
+    $('start').classList.remove('hidden');
+    $('meta').textContent = '';
+    const savedNow = load();
+    $('btnContinue').classList.toggle('hidden', !(savedNow && savedNow.history && savedNow.history.length));
+  }
 
   function showGame() { $('start').classList.add('hidden'); $('tableWrap').classList.remove('hidden'); }
   function startHandView() { renderMeta(); }
 
   const saved = load();
   if (saved && saved.history && saved.history.length) $('btnContinue').classList.remove('hidden');
+  syncSoundButton();
+  $('countChoices').querySelectorAll('button').forEach(b => b.onclick = () => setCount(+b.dataset.count));
+  $('countInput').onchange = () => setCount(parseInt($('countInput').value, 10));
+  $('levelChoices').querySelectorAll('button').forEach(b => b.onclick = () => setLevel(b.dataset.level));
+  renderPreview();
+  const sel = document.createElement('select');
+  sel.id = 'levelSelect';
+  sel.title = '切换难度';
+  sel.innerHTML = '<option value="progress">难度：逐渐提高</option>' + LEVELS.map((l, i) => '<option value="' + i + '">难度：' + l.name + '</option>').join('');
+  sel.onchange = () => {
+    if (!state) return;
+    if (sel.value === 'progress') state.levelMode = 'progress';
+    else { state.levelMode = 'fixed'; state.levelIndex = +sel.value; }
+    save();
+    renderMeta();
+  };
+  $('btnSound').parentNode.insertBefore(sel, $('btnSound'));
 })();
